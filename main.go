@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"syscall"
 )
 
 func main() {
@@ -18,21 +19,46 @@ func runMain() error {
 		return fmt.Errorf("Usage: go run main.go <command> [args...]\n")
 	}
 
-	command := os.Args[1]
-	args := os.Args[2:]
+	switch os.Args[1] {
+	case "run":
+		return run()
+	case "child":
+		return child()
+	default:
+		return fmt.Errorf("Unknown command: %s", os.Args[1])
+	}
+}
 
-	fmt.Printf("[chibitainer] executing: %s %v\n", command, args)
+func run() error {
+	fmt.Printf("[Parent] PID: %d, spawning child...\n", os.Getpid())
 
-	cmd := exec.Command(command, args...)
+	cmd := exec.Command("/proc/self/exe", append([]string{"child"}, os.Args[2:]...)...)
+
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags: syscall.CLONE_NEWUTS | // new hostname namespace
+			syscall.CLONE_NEWPID | // New process PID namespace
+			syscall.CLONE_NEWNS, // New mount (filesystem) namespace
+	}
 
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("Error: %w", err)
+	return cmd.Run()
+}
+
+func child() error {
+	fmt.Printf("[child] PID: %d, entering isolation...\n", os.Getpid())
+
+	if err := syscall.Sethostname([]byte("chibitainer")); err != nil {
+		return fmt.Errorf("Failed to set hostname: %w", err)
 	}
 
-	fmt.Println("[chibitainer] Command finished successfully")
-	return nil
+	cmd := exec.Command(os.Args[2], os.Args[3:]...)
+
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	return cmd.Run()
 }
