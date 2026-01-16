@@ -54,11 +54,25 @@ func child() error {
 		return fmt.Errorf("Failed to set hostname: %w", err)
 	}
 
+	if err := syscall.Chroot("rootfs"); err != nil {
+		return fmt.Errorf("Failed to chroot: %w\n", err)
+	}
+
+	if err := os.Chdir("/"); err != nil {
+		return fmt.Errorf("Failed to chdir to /: %w\n", err)
+	}
+
+	if err := syscall.Mount("proc", "proc", "proc", 0, ""); err != nil {
+		return fmt.Errorf("Failed to mount proc: %w", err)
+	}
+
 	cmd := exec.Command(os.Args[2], os.Args[3:]...)
 
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+
+	defer syscall.Unmount("proc", 0)
 
 	return cmd.Run()
 }
