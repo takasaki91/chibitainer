@@ -50,6 +50,22 @@ func run() error {
 func child() error {
 	fmt.Printf("[child] PID: %d, entering isolation...\n", os.Getpid())
 
+	cgPath := "/sys/fs/cgroup/chibitainer"
+
+	if err := os.MkdirAll(cgPath, 0755); err != nil && !os.IsExist(err) {
+		return fmt.Errorf("Failed to create cgroup dir: %w", err)
+	}
+
+	if err := os.WriteFile(cgPath+"/cgroup.procs", []byte(fmt.Sprintf("%d", os.Getpid())), 0644); err != nil {
+		return fmt.Errorf("Failed to add process to cgroup: %w", err)
+	}
+
+	if err := os.WriteFile(cgPath+"/pids.max", []byte("10"), 0644); err != nil {
+		return fmt.Errorf("Failed to set pids.max: %w", err)
+	}
+
+	defer os.Remove(cgPath)
+
 	if err := syscall.Sethostname([]byte("chibitainer")); err != nil {
 		return fmt.Errorf("Failed to set hostname: %w", err)
 	}
