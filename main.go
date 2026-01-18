@@ -105,6 +105,10 @@ func (c *Container) Child() error {
 		return fmt.Errorf("Failed to set veth-guest up: %w", err)
 	}
 
+	if err := exec.Command("ip", "route", "add", "default", "via", "10.0.0.1").Run(); err != nil {
+		return fmt.Errorf("Failed to add default gateway: %w", err)
+	}
+
 	if err := c.limitResources(); err != nil {
 		return err
 	}
