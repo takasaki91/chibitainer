@@ -45,24 +45,65 @@ func runMain(c *Container) error {
 func (c *Container) Parent() error {
 	fmt.Printf("[Parent] PID: %d, spawning child...\n", os.Getpid())
 
+	pipeR, pipeW, err := os.Pipe()
+
+	if err != nil {
+		return fmt.Errorf("Pipe failed, %w", err)
+	}
+
+	defer pipeW.Close()
+
 	cmd := exec.Command("/proc/self/exe", append([]string{"child"}, os.Args[2:]...)...)
 
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags: syscall.CLONE_NEWUTS | // new hostname namespace
 			syscall.CLONE_NEWPID | // New process PID namespace
-			syscall.CLONE_NEWNS, // New mount (filesystem) namespace
+			syscall.CLONE_NEWNS | // New mount (filesystem) namespace
+			syscall.CLONE_NEWNET,
 	}
 
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	return cmd.Run()
+	cmd.ExtraFiles = []*os.File{pipeR}
 
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("Start failed %w", err)
+	}
+
+	if err := setupNetwork(cmd.Process.Pid); err != nil {
+		cmd.Process.Kill()
+		return fmt.Errorf("Network setup failed %w", err)
+	}
+
+	pipeW.Close()
+
+	return cmd.Wait()
 }
 
 func (c *Container) Child() error {
 	fmt.Printf("[child] PID: %d, entering isolation...\n", os.Getpid())
+
+	pipe := os.NewFile(3, "pipe")
+
+	b := make([]byte, 1)
+	pipe.Read(b)
+	pipe.Close()
+
+	fmt.Println("[child] Network ready! Configure IP...")
+
+	if err := exec.Command("ip", "link", "set", "lo", "up").Run(); err != nil {
+		return fmt.Errorf("Failed to set lo up.: %w", err)
+	}
+
+	if err := exec.Command("ip", "addr", "add", "10.0.0.2/24", "dev", "veth-guest").Run(); err != nil {
+		return fmt.Errorf("Failed to add ip: %w", err)
+	}
+
+	if err := exec.Command("ip", "link", "set", "veth-guest", "up").Run(); err != nil {
+		return fmt.Errorf("Failed to set veth-guest up: %w", err)
+	}
 
 	if err := c.limitResources(); err != nil {
 		return err
@@ -118,5 +159,25 @@ func (c *Container) setupFilesystem() error {
 	if err := syscall.Mount("proc", "proc", "proc", 0, ""); err != nil {
 		return fmt.Errorf("Failed to mount proc: %w", err)
 	}
+	return nil
+}
+
+func setupNetwork(pid int) error {
+	if err := exec.Command("ip", "link", "add", "veth-host", "type", "veth", "peer", "name", "veth-guest").Run(); err != nil {
+		return fmt.Errorf("Failed to create veth peer %w", err)
+	}
+
+	if err := exec.Command("ip", "link", "set", "veth-guest", "netns", fmt.Sprintf("%d", pid)).Run(); err != nil {
+		return fmt.Errorf("Failed to move veth to ns: %w", err)
+	}
+
+	if err := exec.Command("ip", "addr", "add", "10.0.0.1/24", "dev", "veth-host").Run(); err != nil {
+		return fmt.Errorf("Failed to add ip to veth-host: %w", err)
+	}
+
+	if err := exec.Command("ip", "link", "set", "veth-host", "up").Run(); err != nil {
+		return fmt.Errorf("Failed to set veth-host up: %w", err)
+	}
+
 	return nil
 }
