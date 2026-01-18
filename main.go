@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,50 +11,77 @@ import (
 type Container struct {
 	RootFS   string
 	Hostname string
-	PidsMax  string
+	PidsMax  int
+	IP       string
+	Commands []string
 }
 
 func main() {
-
-	c := &Container{
-		RootFS:   "rootfs",
-		Hostname: "chibitainer",
-		PidsMax:  "10",
-	}
-
-	if err := runMain(c); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-}
-
-func runMain(c *Container) error {
 	if len(os.Args) < 2 {
-		return fmt.Errorf("Usage: ./chibitainer run <command>\n")
+		fmt.Fprintf(os.Stderr, "Usage: %s run <command>\n", os.Args[0])
+		os.Exit(1)
 	}
 
 	switch os.Args[1] {
 	case "run":
-		return c.Parent()
+		runParent()
 	case "child":
-		return c.Child()
+		runChild()
 	default:
-		return fmt.Errorf("Unknown command: %s", os.Args[1])
+		fmt.Fprintf(os.Stderr, "Unknown command: %s", os.Args[1])
+		os.Exit(1)
 	}
 }
 
-func (c *Container) Parent() error {
-	fmt.Printf("[Parent] PID: %d, spawning child...\n", os.Getpid())
+func parseArgs(args []string) (*Container, error) {
+	fs := flag.NewFlagSet("chibitainer", flag.ExitOnError)
+
+	rootfs := fs.String("rootfs", "rootfs", "Path to rootfs")
+	hostname := fs.String("hostname", "chibitainer", "Container hostname")
+	pids := fs.Int("pids", 20, "Max pids")
+	ip := fs.String("ip", "10.0.0.2", "Container IP address")
+
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+
+	if fs.NArg() < 1 {
+		return nil, fmt.Errorf("command is required")
+	}
+
+	return &Container{
+		RootFS:   *rootfs,
+		Hostname: *hostname,
+		PidsMax:  *pids,
+		IP:       *ip,
+		Commands: fs.Args(),
+	}, nil
+}
+
+func runParent() {
+	c, err := parseArgs(os.Args[2:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error parsing args: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("[Parent] PID: %d, Config: %+v\n", os.Getpid(), c)
 
 	pipeR, pipeW, err := os.Pipe()
-
 	if err != nil {
-		return fmt.Errorf("Pipe failed, %w", err)
+		panic(err)
 	}
 
 	defer pipeW.Close()
 
-	cmd := exec.Command("/proc/self/exe", append([]string{"child"}, os.Args[2:]...)...)
+	args := []string{"child"}
+	args = append(args, "--rootfs", c.RootFS)
+	args = append(args, "--hostname", c.Hostname)
+	args = append(args, "--pids", fmt.Sprintf("%d", c.PidsMax))
+	args = append(args, "--ip", c.IP)
+	args = append(args, c.Commands...)
+
+	cmd := exec.Command("/proc/self/exe", args...)
 
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags: syscall.CLONE_NEWUTS | // new hostname namespace
@@ -65,25 +93,29 @@ func (c *Container) Parent() error {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-
 	cmd.ExtraFiles = []*os.File{pipeR}
 
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("Start failed %w", err)
+		fmt.Fprintf(os.Stderr, "Start failed: %v\n", err)
+		os.Exit(1)
 	}
 
 	if err := setupNetwork(cmd.Process.Pid); err != nil {
 		cmd.Process.Kill()
-		return fmt.Errorf("Network setup failed %w", err)
+		fmt.Fprintf(os.Stderr, "Network setup failed %v\n", err)
+		os.Exit(1)
 	}
 
 	pipeW.Close()
-
-	return cmd.Wait()
+	cmd.Wait()
 }
 
-func (c *Container) Child() error {
-	fmt.Printf("[child] PID: %d, entering isolation...\n", os.Getpid())
+func runChild() {
+	c, err := parseArgs(os.Args[2:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error parsing args: %v\n", err)
+		os.Exit(1)
+	}
 
 	pipe := os.NewFile(3, "pipe")
 
@@ -91,35 +123,26 @@ func (c *Container) Child() error {
 	pipe.Read(b)
 	pipe.Close()
 
-	fmt.Println("[child] Network ready! Configure IP...")
+	fmt.Printf("[child] Starting... IP=%s, PidsMax=%d\n", c.IP, c.PidsMax)
 
-	if err := exec.Command("ip", "link", "set", "lo", "up").Run(); err != nil {
-		return fmt.Errorf("Failed to set lo up.: %w", err)
+	mustRun("ip", "link", "set", "lo", "up")
+	mustRun("ip", "addr", "add", c.IP+"/24", "dev", "veth-guest")
+	mustRun("ip", "link", "set", "veth-guest", "up")
+	mustRun("ip", "route", "add", "default", "via", "10.0.0.1")
+
+	if err := limitResources(c); err != nil {
+		fmt.Fprintf(os.Stderr, "Limit failed: %v\n", err)
+		os.Exit(1)
 	}
 
-	if err := exec.Command("ip", "addr", "add", "10.0.0.2/24", "dev", "veth-guest").Run(); err != nil {
-		return fmt.Errorf("Failed to add ip: %w", err)
-	}
-
-	if err := exec.Command("ip", "link", "set", "veth-guest", "up").Run(); err != nil {
-		return fmt.Errorf("Failed to set veth-guest up: %w", err)
-	}
-
-	if err := exec.Command("ip", "route", "add", "default", "via", "10.0.0.1").Run(); err != nil {
-		return fmt.Errorf("Failed to add default gateway: %w", err)
-	}
-
-	if err := c.limitResources(); err != nil {
-		return err
-	}
 	if err := syscall.Sethostname([]byte(c.Hostname)); err != nil {
-		return fmt.Errorf("Failed to set hostname: %w", err)
+		panic(err)
 	}
-	if err := c.setupFilesystem(); err != nil {
-		return err
+	if err := setupFilesystem(c); err != nil {
+		panic(err)
 	}
 
-	cmd := exec.Command(os.Args[2], os.Args[3:]...)
+	cmd := exec.Command(c.Commands[0], c.Commands[1:]...)
 
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
@@ -127,61 +150,62 @@ func (c *Container) Child() error {
 
 	defer syscall.Unmount("proc", 0)
 
-	return cmd.Run()
-
+	if err := cmd.Run(); err != nil {
+		os.Exit(1)
+	}
 }
 
-func (c *Container) limitResources() error {
-	cgPath := "/sys/fs/cgroup/chibitainer"
-	os.MkdirAll(cgPath, 0755)
-
-	if err := os.WriteFile(cgPath+"/cgroup.procs", []byte(fmt.Sprintf("%d", os.Getpid())), 0644); err != nil {
-		return fmt.Errorf("cgourp: Failed to add process: %w", err)
+func mustRun(name string, args ...string) {
+	if err := exec.Command(name, args...).Run(); err != nil {
+		panic(fmt.Errorf("Command %s failed: %w", name, err))
 	}
-
-	if err := os.WriteFile(cgPath+"/pids.max", []byte(c.PidsMax), 0644); err != nil {
-		return fmt.Errorf("cgroup: Failed to set pids.max: %w", err)
-	}
-	return nil
-}
-
-func (c *Container) setupFilesystem() error {
-	opts := "lowerdir=rootfs,upperdir=upper,workdir=work"
-
-	if err := syscall.Mount("overlay", "merged", "overlay", 0, opts); err != nil {
-		return fmt.Errorf("Failed to mount overlay: %w\n", err)
-	}
-
-	if err := syscall.Chroot("merged"); err != nil {
-		return fmt.Errorf("Failed to chroot: %w\n", err)
-	}
-
-	if err := os.Chdir("/"); err != nil {
-		return fmt.Errorf("Failed to chdir to /: %w\n", err)
-	}
-
-	if err := syscall.Mount("proc", "proc", "proc", 0, ""); err != nil {
-		return fmt.Errorf("Failed to mount proc: %w", err)
-	}
-	return nil
 }
 
 func setupNetwork(pid int) error {
 	if err := exec.Command("ip", "link", "add", "veth-host", "type", "veth", "peer", "name", "veth-guest").Run(); err != nil {
-		return fmt.Errorf("Failed to create veth peer %w", err)
+		return err
 	}
 
 	if err := exec.Command("ip", "link", "set", "veth-guest", "netns", fmt.Sprintf("%d", pid)).Run(); err != nil {
-		return fmt.Errorf("Failed to move veth to ns: %w", err)
+		return err
 	}
 
 	if err := exec.Command("ip", "addr", "add", "10.0.0.1/24", "dev", "veth-host").Run(); err != nil {
-		return fmt.Errorf("Failed to add ip to veth-host: %w", err)
+		return err
 	}
 
 	if err := exec.Command("ip", "link", "set", "veth-host", "up").Run(); err != nil {
-		return fmt.Errorf("Failed to set veth-host up: %w", err)
+		return err
 	}
 
+	return nil
+}
+
+func limitResources(c *Container) error {
+	cgPath := "/sys/fs/cgroup/chibitainer"
+	os.MkdirAll(cgPath, 0755)
+
+	os.WriteFile(cgPath+"/cgroup.procs", []byte(fmt.Sprintf("%d", os.Getpid())), 0644)
+	return os.WriteFile(cgPath+"/pids.max", []byte(fmt.Sprintf("%d", c.PidsMax)), 0644)
+}
+
+func setupFilesystem(c *Container) error {
+	opts := fmt.Sprintf("lowerdir=%s,upperdir=upper,workdir=work", c.RootFS)
+
+	if err := syscall.Mount("overlay", "merged", "overlay", 0, opts); err != nil {
+		return err
+	}
+
+	if err := syscall.Chroot("merged"); err != nil {
+		return err
+	}
+
+	if err := os.Chdir("/"); err != nil {
+		return err
+	}
+
+	if err := syscall.Mount("proc", "proc", "proc", 0, ""); err != nil {
+		return err
+	}
 	return nil
 }
