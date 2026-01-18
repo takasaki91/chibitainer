@@ -101,7 +101,13 @@ func (c *Container) limitResources() error {
 }
 
 func (c *Container) setupFilesystem() error {
-	if err := syscall.Chroot(c.RootFS); err != nil {
+	opts := "lowerdir=rootfs,upperdir=upper,workdir=work"
+
+	if err := syscall.Mount("overlay", "merged", "overlay", 0, opts); err != nil {
+		return fmt.Errorf("Failed to mount overlay: %w\n", err)
+	}
+
+	if err := syscall.Chroot("merged"); err != nil {
 		return fmt.Errorf("Failed to chroot: %w\n", err)
 	}
 
